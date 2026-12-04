@@ -7,8 +7,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 
 /**
- * A super-k-mer is a run of neighboring k-mers sharing a minimizer.
- * Stored as a 2-byte length followed by the bases, 4 per byte.
+ * - A super-k-mer is a run of neighboring k-mers sharing a minimizer.
+ * - Stored as a 2-byte length followed by the bases, 4 per byte.
  */
 final class SuperKmers {
 
@@ -19,7 +19,7 @@ final class SuperKmers {
     }
 
     /** Splits record[from, to) into super-k-mers and appends them to the bins. */
-    static void split(Fasta record, int from, int to, int k, int skip, OutputStream[] bins)
+    static int split(Fasta record, int from, int to, int k, int skip, OutputStream[] bins)
             throws IOException {
         Splitter splitter = new Splitter(record, k, skip, bins.length);
         record.forEachKmer(Math.min(MINIMIZER, k), true, from, to,
@@ -32,6 +32,7 @@ final class SuperKmers {
                 splitter.local[i].writeTo(bins[i]);
             }
         }
+        return splitter.emitted;
     }
 
     /** Decodes a whole bin into canonical k-mers, packed back to back. */
@@ -100,6 +101,7 @@ final class SuperKmers {
         private int head, tail, run, previousPos = -2;
         private int first = -1, previousStart;
         private long minimizer;
+        int emitted;
 
         Splitter(Fasta record, int k, int skip, int bins) {
             this.record = record;
@@ -143,19 +145,23 @@ final class SuperKmers {
         void emit() {
             if (first < 0) return;
             int len = previousStart + k - first;
-            int bin = (int) (mix(minimizer) >>> 40) & (local.length - 1);
-            if (local[bin] == null) local[bin] = new ByteArrayOutputStream();
-            ByteArrayOutputStream out = local[bin];
-            out.write(len >>> 8);
-            out.write(len);
-            for (int i = 0; i < len; i += 4) {
+            int packedBytes = (len + 3) / 4;
+            byte[] rec = new byte[2 + packedBytes];
+            rec[0] = (byte) (len >>> 8);
+            rec[1] = (byte) len;
+            for (int i = 0, outIdx = 2; i < len; i += 4, outIdx++) {
                 int packed = 0;
                 for (int j = 0; j < 4; j++) {
                     packed <<= 2;
                     if (i + j < len) packed |= record.getRawCodeUnchecked(first + i + j);
                 }
-                out.write(packed);
+                rec[outIdx] = (byte) packed;
             }
+
+            int bin = (int) (mix(minimizer) >>> 40) & (local.length - 1);
+            if (local[bin] == null) local[bin] = new ByteArrayOutputStream(256);
+            local[bin].write(rec, 0, rec.length);
+            emitted++;
         }
     }
 }

@@ -27,6 +27,8 @@ public class Fasta {
 
     private byte[] name = new byte[0];
     private int nameLength = 0;
+    private byte[] description = new byte[0];
+    private int descriptionLength = 0;
     private long[] bases = new long[128];    // 32 bases per long
     private long[] ambiguous = new long[64]; // 1 bit per base, 64 per long
     private int seqLength = 0;
@@ -43,8 +45,48 @@ public class Fasta {
         return new String(name, 0, nameLength, StandardCharsets.UTF_8);
     }
 
+    public void setDescription(byte[] buf, int off, int len) {
+        if (len <= 0) {
+            descriptionLength = 0;
+            return;
+        }
+        if (description.length < len) {
+            description = new byte[len];
+        }
+        System.arraycopy(buf, off, description, 0, len);
+        descriptionLength = len;
+    }
+
+    public String getDescriptionString() {
+        return new String(description, 0, descriptionLength, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Splits a full header line into name (before the first space) and
+     * description (everything after the first space until end of line).
+     */
+    public void setHeader(byte[] buf, int off, int len) {
+        int spaceIdx = -1;
+        for (int i = 0; i < len; i++) {
+            if (buf[off + i] == ' ') {
+                spaceIdx = i;
+                break;
+            }
+        }
+        if (spaceIdx < 0) {
+            setName(buf, off, len);
+            descriptionLength = 0;
+        } else {
+            setName(buf, off, spaceIdx);
+            int descStart = off + spaceIdx + 1;
+            int descLen = len - spaceIdx - 1;
+            setDescription(buf, descStart, descLen);
+        }
+    }
+
     public void reset() {
         nameLength = 0;
+        descriptionLength = 0;
         seqLength = 0;
     }
 
@@ -146,11 +188,17 @@ public class Fasta {
     }
 
     /** Ambiguous bases come back as 'N'; case and 'U' are not preserved. */
+    /** Ambiguous bases come back as 'N'; case and 'U' are not preserved. */
     public String getSequenceString() {
-        byte[] s = new byte[seqLength];
-        for (int i = 0; i < seqLength; i++) {
-            int c = (int) (bases[i >>> 5] >>> (62 - ((i & 31) << 1))) & 3;
-            s[i] = (byte) (isAmbiguousUnchecked(i) ? 'N' : "ACGT".charAt(c));
+        return getSequenceString(0, seqLength);
+    }
+
+    /** Bases [start, end) as text. */
+    public String getSequenceString(int start, int end) {
+        java.util.Objects.checkFromToIndex(start, end, seqLength);
+        byte[] s = new byte[end - start];
+        for (int i = start; i < end; i++) {
+            s[i - start] = (byte) (isAmbiguousUnchecked(i) ? 'N' : "ACGT".charAt(getRawCodeUnchecked(i)));
         }
         return new String(s, StandardCharsets.US_ASCII);
     }
@@ -306,6 +354,8 @@ public class Fasta {
         Fasta f = new Fasta();
         f.name = Arrays.copyOf(name, nameLength);
         f.nameLength = nameLength;
+        f.description = Arrays.copyOf(description, descriptionLength);
+        f.descriptionLength = descriptionLength;
         f.bases = Arrays.copyOf(bases, Math.max(1, (int) ((seqLength + 31L) >>> 5)));
         f.ambiguous = Arrays.copyOf(ambiguous, Math.max(1, (int) ((seqLength + 63L) >>> 6)));
         f.seqLength = seqLength;

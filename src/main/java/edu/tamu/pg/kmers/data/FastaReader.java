@@ -111,7 +111,7 @@ public final class FastaReader implements Iterable<Fasta>, AutoCloseable {
                         atLineStart = true;
                         if (inHeader) {
                             inHeader = false;
-                            current.setName(headerBuf.toByteArray(), 0, headerBuf.size());
+                            current.setHeader(headerBuf.toByteArray(), 0, headerBuf.size());
                         }
                         continue;
                     }
@@ -153,7 +153,7 @@ public final class FastaReader implements Iterable<Fasta>, AutoCloseable {
                 }
 
                 if (inHeader) { // last header had no trailing newline
-                    current.setName(headerBuf.toByteArray(), 0, headerBuf.size());
+                    current.setHeader(headerBuf.toByteArray(), 0, headerBuf.size());
                 }
                 return started;
             }

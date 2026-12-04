@@ -1,9 +1,9 @@
 package edu.tamu.pg.kmers;
 
 
-import edu.tamu.pg.kmers.plugins.Count;
-import edu.tamu.pg.kmers.plugins.Query;
+import edu.tamu.pg.kmers.plugins.*;
 import edu.tamu.pg.kmers.utils.Configs;
+import edu.tamu.pg.kmers.utils.Utils;
 import picocli.CommandLine;
 import picocli.CommandLine.*;
 import edu.tamu.pg.kmers.utils.Logger;
@@ -11,10 +11,16 @@ import edu.tamu.pg.kmers.utils.Logger;
 import java.io.IOException;
 import java.util.Locale;
 
-@Command(name = "kmers", description = "kmer utilities", mixinStandardHelpOptions = true, versionProvider = Configs.VersionProvider.class,
+@Command(name = "kmers", description = "kmer utilities", sortOptions = false, mixinStandardHelpOptions = true, versionProvider = Configs.VersionProvider.class,
         subcommands = {
                 Count.class,
-                Query.class
+                Query.class,
+                CountReads.class,
+                Anchors.class,
+                ExtractKmers.class,
+                PanCluster.class,
+                Cohort.class,
+                ExportMatrix.class
         })
 public class Kmers {
     public static void main(String[] args) throws IOException {
@@ -29,7 +35,14 @@ public class Kmers {
                         renderCommands(
                                 cmd,
                                 "Kmer Utilities:",
-                                "count"
+                                "count",
+                                "query",
+                                "count-reads",
+                                "extract-kmers",
+                                "anchors",
+                                "pan-cluster",
+                                "cohort",
+                                "export-matrix"
                         )
         );
 
@@ -55,6 +68,7 @@ public class Kmers {
 
             switch (exitCode) {
                 case 0:
+                    Logger.info(Kmers.class.getSimpleName(), Utils.memstats());
                     Logger.info(Kmers.class.getSimpleName(), "Total execution time: " + executionTime);
                     break;
                 case 2:

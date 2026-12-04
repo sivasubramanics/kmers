@@ -5,6 +5,7 @@ import edu.tamu.pg.kmers.data.FastaReader;
 import edu.tamu.pg.kmers.data.KmerDB;
 import edu.tamu.pg.kmers.tasks.KmerSort;
 import edu.tamu.pg.kmers.utils.Logger;
+import edu.tamu.pg.kmers.utils.Utils;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
@@ -32,6 +33,10 @@ public class Query implements Runnable {
     @Option(names = {"-t", "--threads"}, description = "Threads [0 = all cores]", defaultValue = "0")
     private int threads = 0;
 
+    private final String CLASS_NAME = Query.class.getSimpleName();
+    private static final long PROGRESS_BASES_STEP = 5L << 20; // 5 MB
+    private static final long PROGRESS_SEQ_STEP = 1000L;
+
     private record Result(String name, int length, long total, long unique,
                           long present, long uniquePresent, long cumcount) {
         String toLine() {
@@ -53,7 +58,12 @@ public class Query implements Runnable {
     @Override
     public void run() {
         int t = threads > 0 ? threads : Runtime.getRuntime().availableProcessors();
+        Utils.printCommandLine(new picocli.CommandLine(this), CLASS_NAME);
         ExecutorService pool = Executors.newFixedThreadPool(t);
+        long t0 = System.nanoTime();
+        long sequences = 0;
+        long bases = 0;
+        long lastReportBases = 0;
         try (FastaReader reader = new FastaReader(fastaFile);
              BufferedWriter out = Files.newBufferedWriter(outFile)) {
 
@@ -62,22 +72,42 @@ public class Query implements Runnable {
             db.printSummary();
 
 
-            out.write("name\tlength\ttotal_kmers\tunique_kmers\tkmers_in_db\tunique_kmers_in_db\tcumulative_count");
+            out.write("name\tlength\ttotal_kmers\tunique_kmers\tkmers_in_db\tunique_kmers_in_db\tcumulative_count\n");
 
+            // at most t records in memory; results are written in input order
             // at most t records in memory; results are written in input order
             ArrayDeque<Future<Result>> pending = new ArrayDeque<>();
             for (Fasta record : reader) {
+                sequences++;
+                bases += record.length();
+                if (sequences % PROGRESS_SEQ_STEP == 0 || bases - lastReportBases >= PROGRESS_BASES_STEP) {
+                    Logger.clearProgress();
+                    System.out.printf("\rQueried %,d sequences (%,d bases)", sequences, bases);
+                    System.out.flush();
+                    lastReportBases = bases;
+                }
+
                 Fasta copy = record.copy(); // the reader reuses its record
                 pending.add(pool.submit(() -> analyze(db, copy)));
-                if (pending.size() >= t) write(out, pending.remove());
+                if (pending.size() >= t) {
+                    write(out, pending.remove());
+                }
             }
-            while (!pending.isEmpty()) write(out, pending.remove());
+            while (!pending.isEmpty()) {
+                write(out, pending.remove());
+            }
+
+            if (sequences > 0) {
+                Logger.clearProgress();
+            }
 
         } catch (IOException | InterruptedException | ExecutionException e) {
             throw new RuntimeException(e);
         } finally {
             pool.shutdownNow();
         }
+        Logger.info(CLASS_NAME, String.format("Queried %,d sequences (%,d bases) in %.2f seconds", sequences, bases, (System.nanoTime() - t0) * 1e-9));
+        Logger.info(CLASS_NAME, "Results written to " + outFile);
     }
 
     private static void write(BufferedWriter out, Future<Result> result)

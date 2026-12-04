@@ -1,5 +1,7 @@
 package edu.tamu.pg.kmers.data;
 
+import edu.tamu.pg.kmers.utils.KmerDBLog;
+
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -7,7 +9,6 @@ import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Arrays;
-import edu.tamu.pg.kmers.utils.Logger;
 
 import static java.nio.file.StandardOpenOption.READ;
 
@@ -17,21 +18,31 @@ import static java.nio.file.StandardOpenOption.READ;
  * File layout (big-endian):
  *   header : int magic, version, k, indexBits, minCount, skip; long records
  *   index  : (2^indexBits + 1) longs; first record number of each prefix
- *   records: sorted; k-mer words (least significant first), int count
+ *   records: sorted; k-mer suffix (most significant byte first), int count
+ *
+ * The top indexBits of a k-mer are implied by its index bucket. The suffix is
+ * the low suffixBytes(k, indexBits) bytes of the k-mer; its first byte may
+ * repeat a few prefix bits.
  */
 public final class KmerDB {
 
     public static final int MAGIC = 0x4B4D4442; // "KMDB"
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
     public static final int HEADER_BYTES = 32;
     public static final int MAX_INDEX_BITS = 26;
 
-    private final int k, words, recordBytes, indexBits, minCount, skip, perSegment;
+    private static final String CLASS_NAME = KmerDB.class.getSimpleName();
+
+    private final int k, words, suffixBytes, recordBytes, indexBits, minCount, skip, perSegment;
     private final long size;
     private final long[] index;
     private final MappedByteBuffer[] segments;
-    private static final String CLASS_NAME = KmerDB.class.getSimpleName();
     private final Path file;
+
+    /** Bytes needed to store the part of a k-mer not covered by the index. */
+    public static int suffixBytes(int k, int indexBits) {
+        return (2 * k - indexBits + 7) / 8;
+    }
 
     public KmerDB(Path file) throws IOException {
         this.file = file;
@@ -49,7 +60,8 @@ public final class KmerDB {
                 throw new IOException("Corrupt header: " + file);
             }
             words = (k - 1) / 32 + 1;
-            recordBytes = 8 * words + 4;
+            suffixBytes = suffixBytes(k, indexBits);
+            recordBytes = suffixBytes + Integer.BYTES;
 
             index = new long[(1 << indexBits) + 1];
             long position = HEADER_BYTES;
@@ -86,10 +98,10 @@ public final class KmerDB {
     }
 
     /**
-     * Count of this k-mer or its reverse complement; 0 if not in the table.
-     * Same layout as Fasta: kmer[0] is the least significant word. Not modified.
+     * Record index {@code 0 .. size() - 1} of this k-mer or its reverse complement,
+     * or {@code -1} if not in the table.
      */
-    public int count(long[] kmer) {
+    public long indexOf(long[] kmer) {
         if (kmer.length != words) {
             throw new IllegalArgumentException("Expected " + words + " words for k=" + k);
         }
@@ -105,15 +117,31 @@ public final class KmerDB {
             long mid = (lo + hi) >>> 1;
             MappedByteBuffer s = segments[(int) (mid / perSegment)];
             int offset = (int) (mid % perSegment) * recordBytes;
-            int cmp = 0;
-            for (int w = words - 1; w >= 0 && cmp == 0; w--) {
-                cmp = Long.compareUnsigned(s.getLong(offset + 8 * w), key[w]);
-            }
+            int cmp = compareSuffix(s, offset, key);
             if (cmp < 0) lo = mid + 1;
             else if (cmp > 0) hi = mid - 1;
-            else return s.getInt(offset + 8 * words);
+            else return mid;
         }
-        return 0;
+        return -1L;
+    }
+
+    /** Returns the stored count at a known record index from {@link #indexOf(long[])}. */
+    public int countAt(long recordIndex) {
+        if (recordIndex < 0 || recordIndex >= size) {
+            throw new IndexOutOfBoundsException("recordIndex=" + recordIndex + ", size=" + size);
+        }
+        MappedByteBuffer s = segments[(int) (recordIndex / perSegment)];
+        int offset = (int) (recordIndex % perSegment) * recordBytes;
+        return s.getInt(offset + suffixBytes);
+    }
+
+    /**
+     * Count of this k-mer or its reverse complement; 0 if not in the table.
+     * Same layout as Fasta: kmer[0] is the least significant word. Not modified.
+     */
+    public int count(long[] kmer) {
+        long idx = indexOf(kmer);
+        return idx < 0 ? 0 : countAt(idx);
     }
 
     /** Convenience method for a k-mer given as text. */
@@ -135,6 +163,103 @@ public final class KmerDB {
             kmer[r >>> 5] |= code << ((r & 31) << 1);
         }
         return count(kmer);
+    }
+
+    // ---- Summary ----
+
+    public record Stats(long totalCount, long singletons, int maxCount) {
+        Stats merge(Stats o) {
+            return new Stats(totalCount + o.totalCount, singletons + o.singletons,
+                    Math.max(maxCount, o.maxCount));
+        }
+    }
+
+    /** Everything reported about a database, however the numbers were obtained. */
+    public record Summary(Path file, int k, int indexBits, int minCount, int skip, long size,
+                          Stats stats, long usedBuckets, long largestBucket) {
+
+        public void log() {
+            int suffix = suffixBytes(k, indexBits);
+            int record = suffix + Integer.BYTES;
+            long entries = (1L << indexBits) + 1;
+            long fileBytes = HEADER_BYTES + 8L * entries + size * record;
+            double average = usedBuckets == 0 ? 0.0 : (double) size / usedBuckets;
+
+            new KmerDBLog(CLASS_NAME)
+                    .title("KmerDB info")
+                    .row("KmerDB file", "%s", file)
+                    .row("Version", "%d", VERSION)
+                    .row("K-mer length", "%d", k)
+                    .row("Mode", "canonical (both strands)")
+                    .row("Words per query k-mer", "%d", (k - 1) / 32 + 1)
+                    .row("Suffix size (bytes)", "%d", suffix)
+                    .row("Counter size (bytes)", "%d", Integer.BYTES)
+                    .row("Record size (bytes)", "%d", record)
+                    .row("Index prefix length", "%d", indexBits / 2)
+                    .count("Index entries", entries)
+                    .row("Min count", "%d", minCount)
+                    .row("Skip", "%d", skip)
+                    .count("Unique k-mers stored", size)
+                    .count("Stored with count 1", stats.singletons())
+                    .count("Total occurrences stored", stats.totalCount())
+                    .count("Highest count", stats.maxCount())
+                    .count("Used buckets", usedBuckets)
+                    .row("Average bucket size", "%.1f", average)
+                    .count("Largest bucket size", largestBucket)
+                    .row("File size (MB)", "%,.1f", fileBytes / 1e6)
+                    .end();
+        }
+    }
+
+    /** Computes the summary of an existing database by scanning it. */
+    public Summary summary() {
+        long used = 0, largest = 0;
+        for (int i = 0; i < index.length - 1; i++) {
+            long n = index[i + 1] - index[i];
+            if (n > 0) used++;
+            largest = Math.max(largest, n);
+        }
+        return new Summary(file, k, indexBits, minCount, skip, size, stats(), used, largest);
+    }
+
+    public void printSummary() {
+        summary().log();
+    }
+
+    /** Scans all records in parallel. */
+    public Stats stats() {
+        return Arrays.stream(segments).parallel()
+                .map(this::scan)
+                .reduce(new Stats(0, 0, 0), Stats::merge);
+    }
+
+    private Stats scan(MappedByteBuffer s) {
+        long total = 0, singletons = 0;
+        int max = 0;
+        for (int p = suffixBytes; p < s.limit(); p += recordBytes) {
+            int c = s.getInt(p);
+            total += c;
+            if (c == 1) singletons++;
+            max = Math.max(max, c);
+        }
+        return new Stats(total, singletons, max);
+    }
+
+    // ---- Helpers ----
+
+    private int compareSuffix(ByteBuffer s, int offset, long[] key) {
+        if (suffixBytes >= 4 && suffixBytes <= 8) { // 8 bytes stay inside the record
+            int shift = 64 - 8 * suffixBytes;
+            long stored = s.getLong(offset) >>> shift;
+            long wanted = (key[0] << shift) >>> shift;
+            return Long.compareUnsigned(stored, wanted);
+        }
+        for (int b = suffixBytes - 1, p = offset; b >= 0; b--, p++) {
+            int stored = s.get(p) & 255;
+            int wanted = (int) (key[b >>> 3] >>> ((b & 7) << 3)) & 255;
+            if (stored != wanted) return stored - wanted;
+        }
+        return 0;
     }
 
     private long[] canonical(long[] kmer) {
@@ -180,93 +305,19 @@ public final class KmerDB {
         return b.flip();
     }
 
-    public record Stats(long totalCount, long singletons, int maxCount) {
-        Stats merge(Stats o) {
-            return new Stats(totalCount + o.totalCount, singletons + o.singletons,
-                    Math.max(maxCount, o.maxCount));
+    /** Like indexOf, but the k-mer must already be canonical. Returns -1 if absent. */
+    public long indexOfCanonical(long[] key) {
+        int prefix = prefixOf(key);
+        long lo = index[prefix], hi = index[prefix + 1] - 1;
+        while (lo <= hi) {
+            long mid = (lo + hi) >>> 1;
+            MappedByteBuffer s = segments[(int) (mid / perSegment)];
+            int offset = (int) (mid % perSegment) * recordBytes;
+            int cmp = compareSuffix(s, offset, key);
+            if (cmp < 0) lo = mid + 1;
+            else if (cmp > 0) hi = mid - 1;
+            else return mid;
         }
-    }
-
-    /** Scans all records in parallel. */
-    public Stats stats() {
-        return Arrays.stream(segments).parallel()
-                .map(this::scan)
-                .reduce(new Stats(0, 0, 0), Stats::merge);
-    }
-
-    private Stats scan(MappedByteBuffer s) {
-        long total = 0, singletons = 0;
-        int max = 0;
-        for (int p = 8 * words; p < s.limit(); p += recordBytes) {
-            int c = s.getInt(p);
-            total += c;
-            if (c == 1) singletons++;
-            max = Math.max(max, c);
-        }
-        return new Stats(total, singletons, max);
-    }
-
-    public String summary() {
-        Stats st = stats();
-        long used = 0, largest = 0;
-        for (int i = 0; i < index.length - 1; i++) {
-            long n = index[i + 1] - index[i];
-            if (n > 0) used++;
-            largest = Math.max(largest, n);
-        }
-        long fileBytes = HEADER_BYTES + 8L * index.length + size * recordBytes;
-        return String.format("""
-            KmerDB summary
-              k-mer size              : %d
-              index prefix (bases)    : %d
-              min count / skip        : %d / %d
-              distinct k-mers stored  : %,d
-              total occurrences stored: %,d
-              k-mers with count 1     : %,d
-              highest count           : %,d
-              index buckets used      : %,d of %,d
-              average / largest bucket: %.1f / %,d
-              file size               : %,.1f MB""",
-                k, indexBits / 2, minCount, skip, size, st.totalCount(), st.singletons(),
-                st.maxCount(), used, index.length - 1,
-                used == 0 ? 0.0 : (double) size / used, largest, fileBytes / 1e6);
-    }
-    public void printSummary() {
-        Stats stats = stats();
-
-        long usedBuckets = 0, largestBucket = 0;
-        for (int i = 0; i < index.length - 1; i++) {
-            long n = index[i + 1] - index[i];
-            if (n > 0) usedBuckets++;
-            largestBucket = Math.max(largestBucket, n);
-        }
-        double averageBucket = usedBuckets == 0 ? 0.0 : (double) size / usedBuckets;
-        long fileBytes = HEADER_BYTES + 8L * index.length + size * recordBytes;
-
-        Logger.info(CLASS_NAME, "=================== KmerDB INFO ==================");
-        row("KmerDB file", "%s", file);
-        row("Version", "%d", VERSION);
-        row("Kmer length", "%d", k);
-        row("Mode", "%s", "canonical (both strands)");
-        row("Words per kmer", "%d", words);
-        row("Counter size (bytes)", "%d", Integer.BYTES);
-        row("Record size (bytes)", "%d", recordBytes);
-        row("Index prefix length", "%d", indexBits / 2);
-        row("Index entries", "%,d", index.length);
-        row("Min count", "%d", minCount);
-        row("Max count observed", "%,d", stats.maxCount());
-        row("Skip", "%d", skip);
-        row("Unique kmers stored", "%,d", size);
-        row("Kmers with count = 1", "%,d", stats.singletons());
-        row("Total kmers stored", "%,d", stats.totalCount());
-        row("Used buckets", "%,d", usedBuckets);
-        row("Average bucket size", "%.1f", averageBucket);
-        row("Largest bucket size", "%,d", largestBucket);
-        row("File size (MB)", "%,.1f", fileBytes / 1e6);
-        Logger.info(CLASS_NAME, "==================================================");
-    }
-
-    private static void row(String label, String format, Object value) {
-        Logger.info(CLASS_NAME, String.format("%-25s: " + format, label, value));
+        return -1;
     }
 }
